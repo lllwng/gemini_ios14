@@ -77,10 +77,10 @@ final class GeminiStreamClient: NSObject, URLSessionDataDelegate {
             return
         }
 
-        let modelName = settings.modelID.trimmingCharacters(in: .whitespacesAndNewlines)
+        let modelName = AppSettings.normalizeModelID(settings.modelID, forBaseURL: settings.baseURL)
         guard !modelName.isEmpty else {
             DispatchQueue.main.async {
-                callbacks.onError("Model ID 不能为空，请在设置页填写模型名称。")
+                callbacks.onError("尚未选择模型，请点击顶部标题栏或设置页从接口抓取并选择可用模型。")
             }
             return
         }

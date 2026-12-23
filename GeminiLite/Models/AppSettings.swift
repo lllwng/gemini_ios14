@@ -1,27 +1,25 @@
 import Foundation
 
+struct FetchedModelInfo: Codable, Equatable {
+    let id: String
+    let displayName: String
+    let isRecommendedChatModel: Bool
+}
+
 final class AppSettings {
 
     static let shared = AppSettings()
 
     static let defaultBaseURL = "https://generativelanguage.googleapis.com/v1beta/openai/chat/completions"
-    static let defaultModelID = "gemini-2.5-flash"
     static let defaultPhotoTranslatePrompt = "请识别图片中的所有文字并准确翻译为自然流畅的简体中文。尽量保留原排版结构；若为菜单、路标、说明书或外文界面，请简明对应标注原文与译文。"
     static let defaultTemperature: Float = 0.7
-
-    static let presetModels: [String] = [
-        "gemini-2.5-flash",
-        "gemini-2.5-pro",
-        "gemini-2.5-flash-lite",
-        "gemini-3-flash-preview",
-        "gemini-3.1-pro-preview",
-        "gemini-2.0-flash"
-    ]
 
     private enum Keys {
         static let baseURL = "gemini_lite_base_url"
         static let apiKey = "gemini_lite_api_key"
-        static let modelID = "gemini_lite_model_id"
+        // 使用独立的新 Key，彻底淘汰旧版写入的硬编码默认模型
+        static let selectedModelID = "gemini_lite_selected_model_id_v2"
+        static let cachedModelsJSON = "gemini_lite_cached_models_v2"
         static let photoTranslatePrompt = "gemini_lite_photo_translate_prompt"
         static let systemPrompt = "gemini_lite_system_prompt"
         static let temperature = "gemini_lite_temperature"
@@ -52,14 +50,30 @@ final class AppSettings {
         }
     }
 
+    /// 当前选中的模型 ID（无任何硬编码默认值，完全由接口实时抓取或用户手动指定）
     var modelID: String {
         get {
-            let value = defaults.string(forKey: Keys.modelID)?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
-            return value.isEmpty ? Self.defaultModelID : value
+            return defaults.string(forKey: Keys.selectedModelID)?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
         }
         set {
             let trimmed = newValue.trimmingCharacters(in: .whitespacesAndNewlines)
-            defaults.set(trimmed.isEmpty ? Self.defaultModelID : trimmed, forKey: Keys.modelID)
+            defaults.set(trimmed, forKey: Keys.selectedModelID)
+        }
+    }
+
+    /// 本地缓存的上次从接口抓取到的模型列表（用于离线秒开展示，随时可刷新）
+    var cachedModels: [FetchedModelInfo] {
+        get {
+            guard let data = defaults.data(forKey: Keys.cachedModelsJSON),
+                  let decoded = try? JSONDecoder().decode([FetchedModelInfo].self, from: data) else {
+                return []
+            }
+            return decoded
+        }
+        set {
+            if let data = try? JSONEncoder().encode(newValue) {
+                defaults.set(data, forKey: Keys.cachedModelsJSON)
+            }
         }
     }
 
@@ -100,7 +114,11 @@ final class AppSettings {
 
     /// 解析最终请求的 Chat Completions URL；若用户仅填写到 `/v1` 或 `/openai`，自动补全 `/chat/completions`
     func resolvedEndpointURL() -> URL? {
-        var raw = baseURL.trimmingCharacters(in: .whitespacesAndNewlines)
+        return Self.resolveChatCompletionsURL(from: baseURL)
+    }
+
+    static func resolveChatCompletionsURL(from rawBaseURL: String) -> URL? {
+        var raw = rawBaseURL.trimmingCharacters(in: .whitespacesAndNewlines)
         while raw.hasSuffix("/") {
             raw.removeLast()
         }
@@ -108,5 +126,16 @@ final class AppSettings {
             raw += "/chat/completions"
         }
         return URL(string: raw)
+    }
+
+    /// 规范化模型 ID：针对 Google 官方或 `/v1beta/openai` 兼容层，自动剥离前导 `models/` 避免路径重复拼接
+    static func normalizeModelID(_ rawModelID: String, forBaseURL baseURL: String) -> String {
+        let trimmed = rawModelID.trimmingCharacters(in: .whitespacesAndNewlines)
+        let lowerURL = baseURL.lowercased()
+        if (lowerURL.contains("generativelanguage.googleapis.com") || lowerURL.contains("/v1beta/openai")),
+           trimmed.hasPrefix("models/") {
+            return String(trimmed.dropFirst("models/".count))
+        }
+        return trimmed
     }
 }

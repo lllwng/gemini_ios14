@@ -117,6 +117,7 @@ final class ChatViewController: UIViewController {
         bindInputBarActions()
         loadInitialSession()
         registerKeyboardNotifications()
+        bootstrapLiveModelsIfNeeded()
     }
 
     deinit {
@@ -151,8 +152,8 @@ final class ChatViewController: UIViewController {
         }
         navigationItem.leftBarButtonItem?.accessibilityLabel = "历史会话"
 
-        // 中间：显示当前模型名（点击可直达设置切换模型）
-        navTitleButton.addTarget(self, action: #selector(handleSettingsTapped), for: .touchUpInside)
+        // 中间：显示当前模型名（点击直接弹出实时模型选择器，一键抓取切换）
+        navTitleButton.addTarget(self, action: #selector(handleModelTitleTapped), for: .touchUpInside)
         updateNavigationModelTitle()
         navigationItem.titleView = navTitleButton
 
@@ -198,6 +199,7 @@ final class ChatViewController: UIViewController {
 
     private func updateNavigationModelTitle() {
         let modelName = AppSettings.shared.modelID
+        let displayModel = modelName.isEmpty ? "点击抓取选择模型 ▾" : "\(modelName) ▾"
         let titleAttr = NSMutableAttributedString(
             string: "Gemini\n",
             attributes: [
@@ -207,15 +209,34 @@ final class ChatViewController: UIViewController {
         )
         titleAttr.append(
             NSAttributedString(
-                string: modelName,
+                string: displayModel,
                 attributes: [
                     .font: UIFont.systemFont(ofSize: 14, weight: .semibold),
-                    .foregroundColor: UIColor.label
+                    .foregroundColor: modelName.isEmpty ? UIColor.systemBlue : UIColor.label
                 ]
             )
         )
         navTitleButton.setAttributedTitle(titleAttr, for: .normal)
         navTitleButton.sizeToFit()
+    }
+
+    /// 启动或保存设置后：若已填 API Key 但尚未选定模型（或尚无缓存），自动从接口实时抓取最新模型并选中
+    private func bootstrapLiveModelsIfNeeded() {
+        let settings = AppSettings.shared
+        guard !settings.apiKey.isEmpty else { return }
+        guard settings.modelID.isEmpty || settings.cachedModels.isEmpty else { return }
+
+        ModelService.shared.fetchAvailableModels { [weak self] result in
+            guard let self = self else { return }
+            if case .success(let models) = result {
+                if AppSettings.shared.modelID.isEmpty,
+                   let best = ModelService.shared.pickBestDefaultModel(from: models) {
+                    AppSettings.shared.modelID = best.id
+                    self.updateNavigationModelTitle()
+                    ToastView.show(message: "已自动抓取并选用：\(best.id)", in: self.view)
+                }
+            }
+        }
     }
 
     private func setupLayout() {
@@ -407,6 +428,27 @@ final class ChatViewController: UIViewController {
         present(nav, animated: true, completion: nil)
     }
 
+    @objc private func handleModelTitleTapped() {
+        view.endEditing(true)
+        guard ensureAPIKeyConfiguredOrPrompt() else { return }
+
+        let pickerVC = ModelPickerViewController(
+            baseURL: AppSettings.shared.baseURL,
+            apiKey: AppSettings.shared.apiKey,
+            selectedModelID: AppSettings.shared.modelID,
+            initialModels: AppSettings.shared.cachedModels,
+            autoRefreshOnOpen: AppSettings.shared.cachedModels.isEmpty
+        )
+        pickerVC.onSelectModel = { [weak self] newModelID in
+            guard let self = self else { return }
+            AppSettings.shared.modelID = newModelID
+            self.updateNavigationModelTitle()
+            ToastView.show(message: "已切换模型：\(newModelID)", in: self.view)
+        }
+        let nav = UINavigationController(rootViewController: pickerVC)
+        present(nav, animated: true, completion: nil)
+    }
+
     @objc private func handleSettingsTapped() {
         view.endEditing(true)
         let settingsVC = SettingsViewController()
@@ -414,6 +456,7 @@ final class ChatViewController: UIViewController {
             guard let self = self else { return }
             self.updateNavigationModelTitle()
             ToastView.show(message: "设置已保存", in: self.view)
+            self.bootstrapLiveModelsIfNeeded()
         }
         let nav = UINavigationController(rootViewController: settingsVC)
         present(nav, animated: true, completion: nil)
@@ -637,6 +680,52 @@ final class ChatViewController: UIViewController {
         processedImages: [ProcessedImage],
         isQuickPhotoTranslate: Bool
     ) {
+        // 若用户刚填好 API Key 尚未选定模型便直接发送/拍照翻译，先自动实时抓取模型再继续发送
+        if AppSettings.shared.modelID.isEmpty {
+            ToastView.show(message: "正在首次自动抓取可用模型...", in: view)
+            ModelService.shared.fetchAvailableModels { [weak self] result in
+                guard let self = self else { return }
+                switch result {
+                case .success(let models):
+                    if let best = ModelService.shared.pickBestDefaultModel(from: models) {
+                        AppSettings.shared.modelID = best.id
+                        self.updateNavigationModelTitle()
+                        self.executeChatRequestWithSelectedModel(
+                            promptText: promptText,
+                            processedImages: processedImages,
+                            isQuickPhotoTranslate: isQuickPhotoTranslate
+                        )
+                    } else {
+                        ToastView.show(message: "未获取到可用模型，请前往设置手动填写", in: self.view)
+                    }
+                case .failure(let error):
+                    let alert = UIAlertController(
+                        title: "自动抓取模型失败",
+                        message: error.localizedDescription,
+                        preferredStyle: .alert
+                    )
+                    alert.addAction(UIAlertAction(title: "去设置", style: .default, handler: { [weak self] _ in
+                        self?.handleSettingsTapped()
+                    }))
+                    alert.addAction(UIAlertAction(title: "取消", style: .cancel, handler: nil))
+                    self.present(alert, animated: true, completion: nil)
+                }
+            }
+            return
+        }
+
+        executeChatRequestWithSelectedModel(
+            promptText: promptText,
+            processedImages: processedImages,
+            isQuickPhotoTranslate: isQuickPhotoTranslate
+        )
+    }
+
+    private func executeChatRequestWithSelectedModel(
+        promptText: String,
+        processedImages: [ProcessedImage],
+        isQuickPhotoTranslate: Bool
+    ) {
         // 1. 将预处理后的 JPEG 写入 Documents/ChatImages/，JSON 中只存文件名
         var savedFileNames: [String] = []
         for item in processedImages {
@@ -782,11 +871,16 @@ final class ChatViewController: UIViewController {
         let lastIndex = currentSession.messages.count - 1
         guard currentSession.messages[lastIndex].role == .assistant else { return }
 
+        var displayError = errorDescription
+        if errorDescription.contains("404") || errorDescription.contains("NOT_FOUND") {
+            displayError += "\n\n💡 提示：当前选中的模型可能不可用或已停用，请点击顶部模型名称重新抓取并切换最新模型。"
+        }
+
         if streamingBufferText.isEmpty {
-            currentSession.messages[lastIndex].text = "⚠️ 请求失败\n\(errorDescription)"
+            currentSession.messages[lastIndex].text = "⚠️ 请求失败\n\(displayError)"
             currentSession.messages[lastIndex].isError = true
         } else {
-            currentSession.messages[lastIndex].text = streamingBufferText + "\n\n⚠️ 流中断：\n\(errorDescription)"
+            currentSession.messages[lastIndex].text = streamingBufferText + "\n\n⚠️ 流中断：\n\(displayError)"
         }
         currentSession.updatedAt = Date()
         syncCurrentSessionToStorage()

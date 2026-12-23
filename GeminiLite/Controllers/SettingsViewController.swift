@@ -25,7 +25,12 @@ final class SettingsViewController: UIViewController {
     private let apiKeyField = UITextField()
     private let toggleKeyVisibilityButton = UIButton(type: .system)
     private let modelIDField = UITextField()
-    private var modelTagButtons: [UIButton] = []
+
+    private let fetchModelsButton = UIButton(type: .system)
+    private let openPickerButton = UIButton(type: .system)
+    private let dynamicModelsContainer = UIStackView()
+    private let modelFetchStatusLabel = UILabel()
+    private var dynamicModelTagButtons: [UIButton] = []
 
     private let temperatureValueLabel = UILabel()
     private let temperatureSlider = UISlider()
@@ -35,6 +40,9 @@ final class SettingsViewController: UIViewController {
     private let storageInfoLabel = UILabel()
 
     private var isAPIKeyVisible = false
+    private var isFetchingModels = false
+    private var fetchedModels: [FetchedModelInfo] = []
+    private var didAttemptAutoFetchOnAppear = false
 
     override func viewDidLoad() {
         super.viewDidLoad()
@@ -57,6 +65,18 @@ final class SettingsViewController: UIViewController {
         setupLayout()
         loadCurrentSettings()
         registerKeyboardNotifications()
+    }
+
+    override func viewDidAppear(_ animated: Bool) {
+        super.viewDidAppear(animated)
+        // 若已填写 API Key 且本地还没有抓取过模型列表，进入设置页时自动抓取
+        if !didAttemptAutoFetchOnAppear {
+            didAttemptAutoFetchOnAppear = true
+            let key = (apiKeyField.text ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
+            if !key.isEmpty && fetchedModels.isEmpty {
+                fetchLiveModels(autoSelectIfEmpty: true, showSuccessToast: false)
+            }
+        }
     }
 
     deinit {
@@ -84,19 +104,11 @@ final class SettingsViewController: UIViewController {
         tapDismiss.cancelsTouchesInView = false
         scrollView.addGestureRecognizer(tapDismiss)
 
-        // 1. 接口与密钥卡片
         contentStack.addArrangedSubview(buildAPISectionCard())
-
-        // 2. 模型与温度卡片
         contentStack.addArrangedSubview(buildModelSectionCard())
-
-        // 3. 拍照翻译提示词卡片
         contentStack.addArrangedSubview(buildPhotoTranslateSectionCard())
-
-        // 4. 全局 System Prompt 卡片
         contentStack.addArrangedSubview(buildSystemPromptSectionCard())
 
-        // 5. 本地图片存储统计
         storageInfoLabel.font = .systemFont(ofSize: 12)
         storageInfoLabel.textColor = .secondaryLabel
         storageInfoLabel.textAlignment = .center
@@ -199,7 +211,7 @@ final class SettingsViewController: UIViewController {
         card.addArrangedSubview(keyRow)
 
         let tipLabel = UILabel()
-        tipLabel.text = "密钥仅保存在本机 UserDefaults 中，绝不会硬编码或上传至第三方。"
+        tipLabel.text = "密钥仅保存在本机 UserDefaults 中。填入 API Key 后可直接在下方实时抓取账号支持的全部最新模型。"
         tipLabel.font = .systemFont(ofSize: 12)
         tipLabel.textColor = .secondaryLabel
         tipLabel.numberOfLines = 0
@@ -211,38 +223,47 @@ final class SettingsViewController: UIViewController {
     private func buildModelSectionCard() -> UIView {
         let card = makeCardContainer()
 
-        card.addArrangedSubview(makeSectionHeader(title: "Model ID (可自由输入或点击快捷标签)"))
-        styleTextField(modelIDField, placeholder: AppSettings.defaultModelID)
+        // 标题行 + 「实时抓取模型」按钮
+        let headerRow = UIStackView()
+        headerRow.axis = .horizontal
+        headerRow.alignment = .center
+        headerRow.distribution = .equalSpacing
+
+        let titleLabel = UILabel()
+        titleLabel.text = "Model ID (实时接口抓取)"
+        titleLabel.font = .systemFont(ofSize: 14, weight: .semibold)
+        titleLabel.textColor = .label
+        headerRow.addArrangedSubview(titleLabel)
+
+        fetchModelsButton.setTitle("🔄 实时抓取模型", for: .normal)
+        fetchModelsButton.titleLabel?.font = .systemFont(ofSize: 13, weight: .semibold)
+        fetchModelsButton.addTarget(self, action: #selector(handleFetchModelsTapped), for: .touchUpInside)
+        headerRow.addArrangedSubview(fetchModelsButton)
+        card.addArrangedSubview(headerRow)
+
+        styleTextField(modelIDField, placeholder: "点击「实时抓取模型」自动获取，或手动输入")
         modelIDField.keyboardType = .asciiCapable
         modelIDField.addTarget(self, action: #selector(handleModelFieldEditingChanged), for: .editingChanged)
         card.addArrangedSubview(modelIDField)
 
-        // 快捷模型切换标签（双列胶囊网格，适配 iPhone X 375pt 宽度）
-        let presets = AppSettings.presetModels
-        modelTagButtons.removeAll()
-        var index = 0
-        while index < presets.count {
-            let row = UIStackView()
-            row.axis = .horizontal
-            row.spacing = 8
-            row.distribution = .fillEqually
+        // 打开完整可搜索模型选择器的入口按钮
+        openPickerButton.backgroundColor = UIColor.systemBlue.withAlphaComponent(0.11)
+        openPickerButton.setTitleColor(.systemBlue, for: .normal)
+        openPickerButton.titleLabel?.font = .systemFont(ofSize: 14, weight: .semibold)
+        openPickerButton.layer.cornerRadius = 8
+        openPickerButton.heightAnchor.constraint(equalToConstant: 40).isActive = true
+        openPickerButton.addTarget(self, action: #selector(handleOpenModelPickerTapped), for: .touchUpInside)
+        card.addArrangedSubview(openPickerButton)
 
-            let firstBtn = makeModelTagButton(modelName: presets[index])
-            row.addArrangedSubview(firstBtn)
-            modelTagButtons.append(firstBtn)
+        // 动态渲染从接口抓取到的前排最新模型快捷按钮（绝不使用任何硬编码预设）
+        dynamicModelsContainer.axis = .vertical
+        dynamicModelsContainer.spacing = 8
+        card.addArrangedSubview(dynamicModelsContainer)
 
-            if index + 1 < presets.count {
-                let secondBtn = makeModelTagButton(modelName: presets[index + 1])
-                row.addArrangedSubview(secondBtn)
-                modelTagButtons.append(secondBtn)
-            } else {
-                let spacer = UIView()
-                row.addArrangedSubview(spacer)
-            }
-
-            card.addArrangedSubview(row)
-            index += 2
-        }
+        modelFetchStatusLabel.font = .systemFont(ofSize: 12)
+        modelFetchStatusLabel.textColor = .secondaryLabel
+        modelFetchStatusLabel.numberOfLines = 0
+        card.addArrangedSubview(modelFetchStatusLabel)
 
         // Temperature 滑块 (0.0 ~ 2.0)
         let tempHeader = UIStackView()
@@ -266,7 +287,7 @@ final class SettingsViewController: UIViewController {
         return card
     }
 
-    private func makeModelTagButton(modelName: String) -> UIButton {
+    private func makeDynamicModelTagButton(modelName: String) -> UIButton {
         let btn = UIButton(type: .system)
         btn.setTitle(modelName, for: .normal)
         btn.titleLabel?.font = .systemFont(ofSize: 12, weight: .medium)
@@ -274,8 +295,55 @@ final class SettingsViewController: UIViewController {
         btn.layer.cornerRadius = 8
         btn.layer.borderWidth = 0.8
         btn.contentEdgeInsets = UIEdgeInsets(top: 7, left: 8, bottom: 7, right: 8)
-        btn.addTarget(self, action: #selector(handlePresetModelTapped(_:)), for: .touchUpInside)
+        btn.addTarget(self, action: #selector(handleDynamicModelTagTapped(_:)), for: .touchUpInside)
         return btn
+    }
+
+    private func rebuildDynamicModelTags() {
+        dynamicModelsContainer.arrangedSubviews.forEach { sub in
+            dynamicModelsContainer.removeArrangedSubview(sub)
+            sub.removeFromSuperview()
+        }
+        dynamicModelTagButtons.removeAll()
+
+        let recommended = fetchedModels.filter { $0.isRecommendedChatModel }
+        let displayCandidates = Array((recommended.isEmpty ? fetchedModels : recommended).prefix(6))
+
+        if fetchedModels.isEmpty {
+            openPickerButton.setTitle("从 API 抓取并选择模型 ▸", for: .normal)
+            dynamicModelsContainer.isHidden = true
+            modelFetchStatusLabel.text = "无内置死板预设模型：点击上方按钮将直接请求您的接口获取当前最新可用模型。"
+            return
+        }
+
+        openPickerButton.setTitle("查看全部已抓取模型（共 \(fetchedModels.count) 个，支持搜索）▸", for: .normal)
+        dynamicModelsContainer.isHidden = displayCandidates.isEmpty
+        modelFetchStatusLabel.text = "以下为刚从接口实时抓取到的前排最新模型（点击即可填入，更多请点上方列表搜索）："
+
+        var index = 0
+        while index < displayCandidates.count {
+            let row = UIStackView()
+            row.axis = .horizontal
+            row.spacing = 8
+            row.distribution = .fillEqually
+
+            let firstBtn = makeDynamicModelTagButton(modelName: displayCandidates[index].id)
+            row.addArrangedSubview(firstBtn)
+            dynamicModelTagButtons.append(firstBtn)
+
+            if index + 1 < displayCandidates.count {
+                let secondBtn = makeDynamicModelTagButton(modelName: displayCandidates[index + 1].id)
+                row.addArrangedSubview(secondBtn)
+                dynamicModelTagButtons.append(secondBtn)
+            } else {
+                row.addArrangedSubview(UIView())
+            }
+
+            dynamicModelsContainer.addArrangedSubview(row)
+            index += 2
+        }
+
+        refreshModelTagSelection()
     }
 
     private func buildPhotoTranslateSectionCard() -> UIView {
@@ -312,11 +380,12 @@ final class SettingsViewController: UIViewController {
         baseURLField.text = s.baseURL
         apiKeyField.text = s.apiKey
         modelIDField.text = s.modelID
+        fetchedModels = s.cachedModels
         temperatureSlider.value = s.temperature
         updateTemperatureLabel(s.temperature)
         photoTranslatePromptTextView.text = s.photoTranslatePrompt
         systemPromptTextView.text = s.systemPrompt
-        refreshModelTagSelection()
+        rebuildDynamicModelTags()
         refreshStorageStatsLabel()
     }
 
@@ -345,8 +414,9 @@ final class SettingsViewController: UIViewController {
     }
 
     private func refreshModelTagSelection() {
-        let current = (modelIDField.text ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
-        for btn in modelTagButtons {
+        let rawInput = (modelIDField.text ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
+        let current = AppSettings.normalizeModelID(rawInput, forBaseURL: baseURLField.text ?? AppSettings.defaultBaseURL)
+        for btn in dynamicModelTagButtons {
             let title = btn.title(for: .normal) ?? ""
             let isSelected = (title == current)
             if isSelected {
@@ -357,6 +427,54 @@ final class SettingsViewController: UIViewController {
                 btn.backgroundColor = .tertiarySystemGroupedBackground
                 btn.setTitleColor(.label, for: .normal)
                 btn.layer.borderColor = UIColor.separator.cgColor
+            }
+        }
+    }
+
+    // MARK: - Live Model Fetching
+
+    private func fetchLiveModels(autoSelectIfEmpty: Bool, showSuccessToast: Bool) {
+        guard !isFetchingModels else { return }
+        let liveBaseURL = (baseURLField.text ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
+        let liveAPIKey = (apiKeyField.text ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
+
+        guard !liveAPIKey.isEmpty else {
+            ToastView.show(message: "请先在上方填入 API Key", in: view)
+            apiKeyField.becomeFirstResponder()
+            return
+        }
+
+        isFetchingModels = true
+        fetchModelsButton.isEnabled = false
+        fetchModelsButton.setTitle("抓取中...", for: .normal)
+
+        let effectiveBase = liveBaseURL.isEmpty ? AppSettings.defaultBaseURL : liveBaseURL
+        ModelService.shared.fetchAvailableModels(baseURL: effectiveBase, apiKey: liveAPIKey) { [weak self] result in
+            guard let self = self else { return }
+            self.isFetchingModels = false
+            self.fetchModelsButton.isEnabled = true
+            self.fetchModelsButton.setTitle("🔄 实时抓取模型", for: .normal)
+
+            switch result {
+            case .success(let models):
+                self.fetchedModels = models
+                let currentTyped = (self.modelIDField.text ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
+                if autoSelectIfEmpty && currentTyped.isEmpty,
+                   let best = ModelService.shared.pickBestDefaultModel(from: models) {
+                    self.modelIDField.text = best.id
+                }
+                self.rebuildDynamicModelTags()
+                if showSuccessToast {
+                    ToastView.show(message: "成功抓取 \(models.count) 个可用模型", in: self.view)
+                }
+            case .failure(let error):
+                let alert = UIAlertController(
+                    title: "抓取模型失败",
+                    message: error.localizedDescription,
+                    preferredStyle: .alert
+                )
+                alert.addAction(UIAlertAction(title: "确定", style: .default, handler: nil))
+                self.present(alert, animated: true, completion: nil)
             }
         }
     }
@@ -406,7 +524,47 @@ final class SettingsViewController: UIViewController {
         updateEyeButtonIcon()
     }
 
-    @objc private func handlePresetModelTapped(_ sender: UIButton) {
+    @objc private func handleFetchModelsTapped() {
+        view.endEditing(true)
+        fetchLiveModels(autoSelectIfEmpty: true, showSuccessToast: true)
+    }
+
+    @objc private func handleOpenModelPickerTapped() {
+        view.endEditing(true)
+        let liveBaseURL = (baseURLField.text ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
+        let liveAPIKey = (apiKeyField.text ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
+
+        guard !liveAPIKey.isEmpty else {
+            ToastView.show(message: "请先在上方填写 API Key", in: view)
+            apiKeyField.becomeFirstResponder()
+            return
+        }
+
+        let effectiveBase = liveBaseURL.isEmpty ? AppSettings.defaultBaseURL : liveBaseURL
+        let currentModel = AppSettings.normalizeModelID(modelIDField.text ?? "", forBaseURL: effectiveBase)
+
+        let pickerVC = ModelPickerViewController(
+            baseURL: effectiveBase,
+            apiKey: liveAPIKey,
+            selectedModelID: currentModel,
+            initialModels: fetchedModels,
+            autoRefreshOnOpen: fetchedModels.isEmpty
+        )
+        pickerVC.onModelsFetched = { [weak self] models in
+            guard let self = self else { return }
+            self.fetchedModels = models
+            self.rebuildDynamicModelTags()
+        }
+        pickerVC.onSelectModel = { [weak self] selectedID in
+            guard let self = self else { return }
+            self.modelIDField.text = selectedID
+            self.refreshModelTagSelection()
+        }
+        let nav = UINavigationController(rootViewController: pickerVC)
+        present(nav, animated: true, completion: nil)
+    }
+
+    @objc private func handleDynamicModelTagTapped(_ sender: UIButton) {
         guard let modelName = sender.title(for: .normal) else { return }
         modelIDField.text = modelName
         refreshModelTagSelection()
@@ -430,9 +588,10 @@ final class SettingsViewController: UIViewController {
     @objc private func handleSave() {
         view.endEditing(true)
         let settings = AppSettings.shared
-        settings.baseURL = baseURLField.text ?? AppSettings.defaultBaseURL
+        let savedBase = baseURLField.text ?? AppSettings.defaultBaseURL
+        settings.baseURL = savedBase
         settings.apiKey = apiKeyField.text ?? ""
-        settings.modelID = modelIDField.text ?? AppSettings.defaultModelID
+        settings.modelID = AppSettings.normalizeModelID(modelIDField.text ?? "", forBaseURL: savedBase)
         settings.temperature = (temperatureSlider.value * 10.0).rounded() / 10.0
         settings.photoTranslatePrompt = photoTranslatePromptTextView.text ?? AppSettings.defaultPhotoTranslatePrompt
         settings.systemPrompt = systemPromptTextView.text ?? ""
