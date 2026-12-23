@@ -1,0 +1,44 @@
+name: Build iOS 14 IPA
+
+on:
+  push:
+    branches: [ "main" ]
+  workflow_dispatch:
+
+jobs:
+  build:
+    runs-on: macos-15
+    steps:
+      - name: Checkout code
+        uses: actions/checkout@v4
+
+      - name: Install XcodeGen
+        run: brew install xcodegen
+
+      - name: Generate Xcode project
+        run: xcodegen generate
+
+      - name: Build unsigned app
+        run: |
+          PROJ=$(ls -d *.xcodeproj | head -n 1)
+          TARGET=$(xcodebuild -project "$PROJ" -list -json | python3 -c "import sys,json; print(json.load(sys.stdin)['project']['targets'][0])")
+          xcodebuild -project "$PROJ" \
+            -target "$TARGET" \
+            -sdk iphoneos \
+            -configuration Release \
+            -derivedDataPath build \
+            CODE_SIGNING_ALLOWED=NO \
+            CODE_SIGNING_REQUIRED=NO \
+            CODE_SIGN_IDENTITY=""
+
+      - name: Package IPA
+        run: |
+          mkdir -p Payload
+          cp -r build/Build/Products/Release-iphoneos/*.app Payload/
+          zip -qr Gemini_iOS14.ipa Payload
+
+      - name: Upload IPA
+        uses: actions/upload-artifact@v4
+        with:
+          name: Gemini_iOS14
+          path: Gemini_iOS14.ipa
